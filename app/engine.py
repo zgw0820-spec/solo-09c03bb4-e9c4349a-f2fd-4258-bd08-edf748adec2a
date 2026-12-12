@@ -1,4 +1,4 @@
-"""Core migration engine for the moving-head trial-bench recorder.
+"""Core engine: in-place migration, trigger index and crash-safe rewrites.
 
 A RAW image has ``B`` blocks of 4 KiB; the last ``N`` blocks were free when
 the device was pulled::
@@ -6,9 +6,9 @@ the device was pulled::
     [ 0 ............ M-1 ][ M .... B-1 ]        M = B - N
        recorder data          free tail
 
-The upgrade reserves the first ``N`` slots for an index, so the data area must
-move *backwards* by N in place: original block ``b`` ends up in slot ``b+N``.
-Writing never stops, so everything happens online and in place.
+The upgrade reserves the first ``N`` slots for an index, so the data area
+moves *backwards* by N in place: original block ``b`` ends up in slot
+``b+N``.  Writing never stops, so everything happens online and in place.
 
 Migration rule (descending copy)
 --------------------------------
@@ -18,51 +18,78 @@ Migration rule (descending copy)
 
     source  [M-k-w, M-k-1]   ->   destination  [M-k-w+N, M-k-1+N]
 
-Because ``w <= N`` the lowest destination is ``>= M-k``, i.e. strictly above
-every unmoved source (unmoved originals are ``[0, M-k-1]``), and every
-destination is strictly above every source of the batch.  A destination slot
-therefore holds either the never-written free tail or an already-copied
-(stale) original, so a step is safe to interrupt at any byte and safe to
-replay.  After fsyncing the batch the new ``k`` is committed to
-``aux/progress``; a crash before that replays the batch, a crash after it
-never re-reads data that a later step has overwritten.
+Because ``w <= N`` the lowest destination is ``>= M-k``, strictly above
+every unmoved source, and every destination is strictly above every source
+of the batch.  A destination slot therefore holds either the never-written
+free tail or an already-copied (stale) original, so a step is safe to
+interrupt at any byte and safe to replay.  After fsyncing the batch the new
+``k`` is committed to ``aux/progress``; a crash before that replays the
+batch, a crash after it never re-reads data that a later step overwrote.
 
-When ``k == M`` every original block ``b`` lives at slot ``b+N``; the first N
-slots are then zeroed and the download is ``zeros(N) || slots[N..B-1]``.
+When ``k == M`` every original block ``b`` lives at slot ``b+N``; the first
+N slots are then zeroed and (until an index is built) the download is
+``zeros(N) || slots[N..B-1]``.
 
 Online addressing
 -----------------
-Original block ``b`` is live at slot ``b+N`` iff ``b >= M-k`` (already moved),
-otherwise at slot ``b``.  :meth:`_live_slot` switches exactly at the committed
-frontier, so a rewrite during migration lands where future steps will either
-leave it untouched (moved) or copy it forward (unmoved).
+Original block ``b`` is live at slot ``b+N`` iff ``b >= M-k`` (already
+moved), otherwise at slot ``b``.  :meth:`_live_slot` switches exactly at the
+committed frontier, so a rewrite during migration lands where future steps
+will either leave it untouched (moved) or copy it forward (unmoved).
 
-Rewrites are journaled
-----------------------
-1. stage the slot pre-image in ``aux/wip`` and fsync;
-2. write ``aux/journal`` (slot, generation, pre-image CRC) and fsync;
-3. write the new block and fsync;
-4. unlink the journal and fsync the directory  <- commit point.
+Trigger model
+-------------
+Each 4 KiB block holds ``BLOCK / 2`` little-endian 16-bit samples; the high
+bit is the trigger flag.  Reading original blocks in order, every run of
+consecutive flag-1 samples counts as one trigger, and a run is *not* split
+across block boundaries.  Per data block ``b`` the index stores ``cnt[b]``
+(triggers starting inside the block) and a ``cont`` bit (the block's first
+sample belongs to a run continued from block b-1).
 
-If the service is killed between 2 and 4, restart recovery restores the
-pre-image, so an interrupted rewrite is always fully undone or fully applied.
-A confirmed rewrite (journal gone) is never lost.
+Volume-head index
+-----------------
+Index block 0 is a CRC header (magic, geometry, total trigger count),
+followed by the uint32 ``cnt[]`` array and the packed ``cont`` mask.  The
+whole index occupies at most ``ceil((1 + 4M + M/8) / BLOCK_PAYLOAD)``
+blocks; the upload contract ``M <= 512 N`` guarantees it fits inside the N
+reserved slots.  Locating trigger ``t`` scans the prefix sums of ``cnt``
+(index blocks only) and reads exactly the one data block holding its first
+sample; if ``t`` is out of range no data block is read at all.
+
+Rewrites are journaled (data + index together)
+----------------------------------------------
+1. stage the data-slot pre-image in ``aux/wip`` and fsync;
+2. when an index exists, stage every index block the edit touches in
+   ``aux/iwip`` (at most three 4 KiB blocks) and fsync;
+3. write ``aux/journal`` (slot, generation, flags, pre-image CRC) and fsync;
+4. write the new data block and the rewritten index blocks, fsync;
+5. unlink the journal and fsync the directory  <- commit point.
+
+If the service is killed between 3 and 5, restart recovery restores the
+pre-image(s) from wip/[iwip], so an interrupted rewrite *and its index
+update* are always fully undone together or fully applied together.  A
+confirmed rewrite (journal gone) is never lost and triggers are
+renumbered according to the new contents.
 
 Auxiliary space (outside the image, peak total length): progress 64 B +
-journal 64 B + wip 4 KiB ~= 4.4 KiB, far below the 64 KiB budget.
+journal 64 B + wip 4 KiB + iwip ~= 16 KiB, below the 64 KiB budget.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import struct
 import threading
 
 from . import records
 
 BLOCK = 4096
+SAMPLE = 2
+SAMPLES_PER_BLOCK = BLOCK // SAMPLE            # 2048 little-endian words
 AUX_LIMIT = 64 * 1024
 MAX_BLOCKS = 1 << 20                    # 4 GiB cap; plan.json stays tiny
+INDEX_CAPACITY_FACTOR = 512             # M <= 512 * N per upload contract
 
 
 class ForcedStop(Exception):
@@ -100,7 +127,7 @@ class Migrator:
 
     def __init__(self, root: str):
         self.root = os.path.abspath(root)
-        os.makedirs(self.root, exist_ok=True)
+        os.makedirs(root, exist_ok=True)
         self._guard = threading.Lock()
         self._locks: dict[str, threading.Lock] = {}
         self._workers: dict[str, threading.Thread] = {}
@@ -129,6 +156,9 @@ class Migrator:
     def wip_path(self, image_id: str) -> str:
         return os.path.join(self.aux_dir(image_id), "wip")
 
+    def iwip_path(self, image_id: str) -> str:
+        return os.path.join(self.aux_dir(image_id), "iwip")
+
     def lock(self, image_id: str) -> threading.Lock:
         with self._guard:
             lk = self._locks.get(image_id)
@@ -147,17 +177,13 @@ class Migrator:
                 out.append(name)
         return out
 
-    def import_path(self, image_id: str) -> str:
+    def begin_import(self, image_id: str) -> str:
         """The upload is streamed straight into the image file.
 
         ``plan.json`` is only written once the body is complete, so an aborted
         import never becomes a visible image and no temporary copy of the
         image is needed (which would violate the 64 KiB aux budget).
         """
-        _check_id(image_id)
-        return self.image_path(image_id)
-
-    def begin_import(self, image_id: str) -> str:
         _check_id(image_id)
         if self.exists(image_id):
             raise EngineError("image already exists", code="exists", status=409)
@@ -196,6 +222,11 @@ class Migrator:
         if not 0 < tail_blocks < blocks:
             raise EngineError("tail free blocks must be in (0, blocks)",
                               code="bad_geometry", status=422)
+        if blocks - tail_blocks > INDEX_CAPACITY_FACTOR * tail_blocks:
+            raise EngineError(
+                "data blocks exceed 512x the reserved head blocks; the trigger "
+                "index cannot fit in the volume head",
+                code="index_overflow", status=422)
         if self.exists(image_id):
             raise EngineError("image already exists", code="exists", status=409)
         fd = os.open(self.image_path(image_id), os.O_RDWR)
@@ -248,21 +279,46 @@ class Migrator:
                 pass
 
     def recover(self, image_id: str) -> str | None:
-        """Undo a torn rewrite.  Idempotent; safe before any operation."""
+        """Roll back a torn rewrite and/or a torn index build.
+
+        Idempotent; safe before any operation.  A torn rewrite touches at most
+        one data block, so recovery reads no other part of the data area.
+        """
         journal = records.read_journal(self.journal_path(image_id))
-        if journal is None:
+        if journal is not None:
+            path = self.image_path(image_id)
+            try:
+                old = _read_exact(self.wip_path(image_id), BLOCK)
+            except FileNotFoundError:
+                old = None
+            if old is not None:
+                _write_block(path, journal.slot, old, fsync=True)
+            if journal.indexed:
+                # restore every index block the open edit had staged
+                pairs = records.read_iwip(self.iwip_path(image_id))
+                if pairs:
+                    for idx_slot, idx_old in pairs:
+                        _write_block(path, idx_slot, idx_old, fsync=True)
+            records.unlink_durable(self.journal_path(image_id))
             records.unlink_durable(self.wip_path(image_id))
-            return None
-        old = None
-        try:
-            old = _read_exact(self.wip_path(image_id), BLOCK)
-        except FileNotFoundError:
-            old = None
-        if old is not None:
-            _write_block(self.image_path(image_id), journal.slot, old, fsync=True)
-        records.unlink_durable(self.journal_path(image_id))
-        records.unlink_durable(self.wip_path(image_id))
-        return "rolled_back"
+            records.unlink_durable(self.iwip_path(image_id))
+            result = "rolled_back"
+        else:
+            records.unlink_durable(self.wip_path(image_id))
+            records.unlink_durable(self.iwip_path(image_id))
+            result = None
+
+        prog = records.read_progress(self.progress_path(image_id))
+        if prog.index_building:
+            # the header was never committed: discard the partial index and
+            # give the whole reserved head back as zeros
+            plan = self.plan(image_id)
+            self._zero_head(image_id, plan)
+            records.write_progress(self.progress_path(image_id), prog, prog.next,
+                                   prog.flags
+                                   & ~records.FLAG_INDEX_BUILDING)
+            result = result or "index_rolled_back"
+        return result
 
     def auto_resume(self) -> None:
         """Restart migration for images that were mid-run when the service died."""
@@ -290,11 +346,32 @@ class Migrator:
             self.wait_idle(image_id, timeout=10)
 
     # -- status ------------------------------------------------------------
+    def _read_index_header(self, image_id: str) -> dict | None:
+        fd = os.open(self.image_path(image_id), os.O_RDONLY)
+        try:
+            block0 = os.pread(fd, BLOCK, 0)
+        finally:
+            os.close(fd)
+        if len(block0) != BLOCK:
+            return None
+        return records.unpack_header(block0)
+
     def status(self, image_id: str) -> dict:
         plan = self.plan(image_id)
+        # A torn index build or an open journal left by a killed process must
+        # be settled before reporting, so a plain GET right after restart sees
+        # the recovered (rolled-back) state rather than a stale header.
+        prog0 = records.read_progress(self.progress_path(image_id))
+        if prog0.index_building or os.path.exists(
+                self.journal_path(image_id)):
+            self.recover(image_id)
         prog = records.read_progress(self.progress_path(image_id))
         journal = records.read_journal(self.journal_path(image_id))
         k = min(prog.next, plan.data_blocks)
+        hdr = self._read_index_header(image_id)
+        # a partially written header surviving a crash must never count as an
+        # index: only a CRC-valid header with no open build flag is committed
+        indexed = hdr is not None and not prog.index_building
         complete = k >= plan.data_blocks and prog.zeroed
         worker = self._workers.get(image_id)
         return {
@@ -303,6 +380,7 @@ class Migrator:
             "tail_blocks": plan.N,
             "data_blocks": plan.data_blocks,
             "block_size": BLOCK,
+            "samples_per_block": SAMPLES_PER_BLOCK,
             "moved_blocks": k,
             "remaining_blocks": plan.data_blocks - k,
             "progress": k / plan.data_blocks,
@@ -310,8 +388,13 @@ class Migrator:
             "paused": prog.paused,
             "zeroed": prog.zeroed,
             "migrating": bool(worker and worker.is_alive()),
+            "indexed": indexed,
+            "index_building": prog.index_building,
+            "index_blocks": records.index_blocks_used(plan.data_blocks),
+            "trigger_total": None if hdr is None else hdr["total"],
             "pending_edit": None if journal is None else {
-                "block": journal.block, "slot": journal.slot, "gen": journal.gen},
+                "block": journal.block, "slot": journal.slot, "gen": journal.gen,
+                "indexed": journal.indexed},
             "aux_bytes": self.aux_bytes(image_id),
             "aux_limit": AUX_LIMIT,
         }
@@ -387,6 +470,12 @@ class Migrator:
     def _zero_front(self, image_id: str, plan: Plan, prog: records.Progress) -> None:
         if prog.next < plan.data_blocks or prog.zeroed:
             return
+        self._zero_head(image_id, plan)
+        records.write_progress(self.progress_path(image_id), prog, prog.next,
+                               prog.flags | records.FLAG_ZEROED)
+
+    def _zero_head(self, image_id: str, plan: Plan) -> None:
+        """Write zeros into all N reserved head slots and fsync."""
         fd = os.open(self.image_path(image_id), os.O_RDWR)
         try:
             zeros = b"\0" * BLOCK
@@ -395,8 +484,6 @@ class Migrator:
             os.fsync(fd)
         finally:
             os.close(fd)
-        records.write_progress(self.progress_path(image_id), prog, prog.next,
-                               prog.flags | records.FLAG_ZEROED)
 
     def start_migration(self, image_id: str, chunk: int = 64) -> dict:
         with self.lock(image_id):
@@ -481,10 +568,14 @@ class Migrator:
 
     def write_block(self, image_id: str, b: int, data: bytes,
                     fault_after_bytes: int | None = None,
+                    fault_target: str = "data",
                     persist: bool = True, hard_stop: bool = False) -> dict:
         if len(data) != BLOCK:
             raise EngineError("block must be exactly 4096 bytes",
                               code="bad_block", status=422)
+        if fault_target not in ("data", "index"):
+            raise EngineError("fault_target must be data or index",
+                              code="bad_request", status=400)
         with self.lock(image_id):
             plan = self.plan(image_id)
             if not 0 <= b < plan.data_blocks:
@@ -492,49 +583,406 @@ class Migrator:
             self.recover(image_id)
             prog, k = self._frontier(image_id, plan)
             slot = self._live_slot(plan, k, b)
-            self._atomic_edit(image_id, b, slot, data, prog,
+            hdr = self._read_index_header(image_id)
+            self._atomic_edit(image_id, plan, b, slot, data, prog,
+                              indexed=hdr is not None,
                               fault_after_bytes=fault_after_bytes,
+                              fault_target=fault_target,
                               hard_stop=hard_stop)
             return self.status(image_id)
 
-    def _atomic_edit(self, image_id: str, b: int, slot: int, data: bytes,
-                     prog: records.Progress,
+    def _atomic_edit(self, image_id: str, plan: Plan, b: int, slot: int,
+                     data: bytes, prog: records.Progress, indexed: bool,
                      fault_after_bytes: int | None = None,
+                     fault_target: str = "data",
                      hard_stop: bool = False) -> None:
         path = self.image_path(image_id)
         old = _read_block(path, slot)
+        # 1. durable data pre-image
         records.write_wip(self.wip_path(image_id), old)
-        records.write_journal(self.journal_path(image_id), prog.seq + 1, b, slot,
-                              records.crc32(old))
-        if fault_after_bytes is not None:
+
+        idx_pairs: list[tuple[int, bytes]] = []
+        new_idx: dict[int, bytes] = {}
+        if indexed:
+            # Compute the index delta of the new contents and snapshot every
+            # index block the update touches.  Rewriting block b changes:
+            #   * cnt[b] and cont[b]            (its own starts / continuation)
+            #   * cnt[b+1] and cont[b+1]        (the successor's first sample
+            #     starts a fresh run iff its own flag and b's new last flag)
+            #   * the header total
+            # All of them commit or roll back together.
             fd = os.open(path, os.O_RDWR)
             try:
-                n = max(0, min(fault_after_bytes, BLOCK))
-                records._pwrite_all(fd, data[:n], slot * BLOCK)
-                # simulated crash point: journal and wip remain durable
+                m = plan.data_blocks
+                _, k = self._frontier(image_id, plan)
+                prev_flag = self._prev_flag_locked(image_id, plan, fd, b)
+                old_cnt, _old_cont = self._block_index_locked(plan, fd, b)
+                new_cnt, new_cont, _ = self._scan_block(data, prev_flag)
+                new_last_flag = bool(data[BLOCK - 1] & 0x80)
+                hdr = records.unpack_header(os.pread(fd, BLOCK, 0))
+                if hdr is None:
+                    raise EngineError("index header missing",
+                                      code="corrupt", status=500)
+
+                # successor block (if any): recompute its cnt from its own
+                # current contents using the rewritten predecessor's last flag
+                old_next_cnt = 0
+                new_next_cnt = 0
+                if b + 1 < m:
+                    nxt_slot = self._live_slot(plan, k, b + 1)
+                    nxt_data = os.pread(fd, BLOCK, nxt_slot * BLOCK)
+                    if len(nxt_data) != BLOCK:
+                        raise EngineError("short read of successor block",
+                                          code="corrupt", status=500)
+                    old_next_cnt, _ = self._block_index_locked(plan, fd, b + 1)
+                    new_next_cnt, _, _ = self._scan_block(nxt_data,
+                                                          new_last_flag)
+
+                touched = {0}
+                cnt_slot = records.cnt_offset(b) // BLOCK
+                cont_off, _ = records.cont_bit(m, b)
+                cont_slot = cont_off // BLOCK
+                touched.update((cnt_slot, cont_slot))
+                if b + 1 < m:
+                    nxt_cnt_slot = records.cnt_offset(b + 1) // BLOCK
+                    nxt_off, _ = records.cont_bit(m, b + 1)
+                    nxt_cont_slot = nxt_off // BLOCK
+                    touched.update((nxt_cnt_slot, nxt_cont_slot))
+                for idx_slot in sorted(touched):
+                    idx_old = os.pread(fd, BLOCK, idx_slot * BLOCK)
+                    if len(idx_old) != BLOCK:
+                        raise EngineError("short index read",
+                                          code="corrupt", status=500)
+                    idx_pairs.append((idx_slot, idx_old))
+                # 2. durable index pre-images (before any image mutation)
+                records.write_iwip(self.iwip_path(image_id), idx_pairs)
+
+                idx_new = {s: bytearray(d) for s, d in idx_pairs}
+                # cnt[b]
+                co = records.cnt_offset(b)
+                struct.pack_into("<I", idx_new[cnt_slot],
+                                 co - cnt_slot * BLOCK, new_cnt)
+                # cont bit b
+                _, mask = records.cont_bit(m, b)
+                cell = idx_new[cont_slot]
+                bit_off = cont_off - cont_slot * BLOCK
+                if new_cont:
+                    cell[bit_off] |= mask
+                else:
+                    cell[bit_off] &= ~mask
+                if b + 1 < m:
+                    # cnt[b+1]
+                    nco = records.cnt_offset(b + 1)
+                    struct.pack_into("<I", idx_new[nxt_cnt_slot],
+                                     nco - nxt_cnt_slot * BLOCK, new_next_cnt)
+                    # cont bit b+1
+                    nxt_off, nxt_mask = records.cont_bit(m, b + 1)
+                    nxt_cell = idx_new[nxt_cont_slot]
+                    nxt_bit_off = nxt_off - nxt_cont_slot * BLOCK
+                    nxt_first_flag = bool(nxt_data[1] & 0x80)
+                    if nxt_first_flag and new_last_flag:
+                        nxt_cell[nxt_bit_off] |= nxt_mask
+                    else:
+                        nxt_cell[nxt_bit_off] &= ~nxt_mask
+                # header total: only cnt[b] and cnt[b+1] change the count.
+                # Update the 32-byte header in place; block 0 also holds the
+                # first cnt/cont entries, so it must never be overwritten whole.
+                idx_new[0][:records.IDX_HDR.size] = records.pack_header(
+                    m, plan.N,
+                    (hdr["total"] + (new_cnt - old_cnt)
+                     + (new_next_cnt - old_next_cnt)) & 0xFFFFFFFF
+                )[:records.IDX_HDR.size]
+                new_idx = {s: bytes(v) for s, v in idx_new.items()}
             finally:
                 os.close(fd)
-            if hard_stop:
-                os._exit(75)
-            raise ForcedStop(f"wrote {n} bytes of block {b} into slot {slot}")
+
+        # 3. durable journal -> commit point is its durable removal in step 5
+        records.write_journal(self.journal_path(image_id), prog.seq + 1, b, slot,
+                              records.crc32(old),
+                              flags=records.JF_INDEXED if indexed else 0)
+
         fd = os.open(path, os.O_RDWR)
+        torn = False
         try:
-            records._pwrite_all(fd, data, slot * BLOCK)
+            n_fault = (max(0, min(fault_after_bytes, BLOCK))
+                       if fault_after_bytes is not None else None)
+            if n_fault is not None and indexed and fault_target == "index":
+                # tear the first touched index block before touching data
+                first_slot = idx_pairs[0][0]
+                records._pwrite_all(fd, new_idx[first_slot][:n_fault],
+                                    first_slot * BLOCK)
+                torn = True
+            else:
+                payload = data if n_fault is None else data[:n_fault]
+                records._pwrite_all(fd, payload, slot * BLOCK)
+                if n_fault is not None and fault_target == "data":
+                    torn = True
+                if indexed and not torn:
+                    for idx_slot, idx_data in new_idx.items():
+                        records._pwrite_all(fd, idx_data, idx_slot * BLOCK)
             os.fsync(fd)
         except BaseException:
-            _write_block(path, slot, old, fsync=True)
-            records.unlink_durable(self.journal_path(image_id))
-            records.unlink_durable(self.wip_path(image_id))
-            raise
-        finally:
             os.close(fd)
-        # commit point: durable removal of journal (and dir fsync)
+            self._rollback_open_edit(image_id, path, indexed)
+            raise
+        else:
+            os.close(fd)
+
+        if torn:
+            detail = (f"wrote {n_fault} bytes of "
+                      + ("an index block" if fault_target == "index"
+                         else f"data block {b} (slot {slot})"))
+            if hard_stop:
+                os._exit(75)
+            raise ForcedStop(detail)
+
+        # 5. commit: durable removal of the journal (+ pre-images)
         records.unlink_durable(self.journal_path(image_id))
         records.unlink_durable(self.wip_path(image_id))
+        records.unlink_durable(self.iwip_path(image_id))
+
+    def _rollback_open_edit(self, image_id: str, path: str,
+                            indexed: bool) -> None:
+        journal = records.read_journal(self.journal_path(image_id))
+        if journal is None:
+            return
+        try:
+            old = _read_exact(self.wip_path(image_id), BLOCK)
+            _write_block(path, journal.slot, old, fsync=True)
+        except FileNotFoundError:
+            pass
+        if indexed:
+            pairs = records.read_iwip(self.iwip_path(image_id))
+            if pairs:
+                for idx_slot, idx_old in pairs:
+                    _write_block(path, idx_slot, idx_old, fsync=True)
+        records.unlink_durable(self.journal_path(image_id))
+        records.unlink_durable(self.wip_path(image_id))
+        records.unlink_durable(self.iwip_path(image_id))
+
+    # -- trigger scanning --------------------------------------------------
+    @staticmethod
+    def _scan_block(data: bytes, prev_flag: bool) -> tuple[int, bool, int]:
+        """Return (triggers starting here, first-sample continuation, cnt).
+
+        A trigger starts at sample ``i`` when its flag is 1 and the flag
+        immediately before it (the previous block's last sample when ``i`` is
+        0) was 0.  Runs spanning a block boundary are therefore counted once,
+        at their true first sample.
+        """
+        flags = bytes(data[i * 2 + 1] & 0x80 for i in range(SAMPLES_PER_BLOCK))
+        cont = bool(flags[0] and prev_flag)
+        cnt = 0
+        for i, bit in enumerate(flags):
+            prior = prev_flag if i == 0 else bool(flags[i - 1])
+            if bit and not prior:
+                cnt += 1
+        return cnt, cont, cnt
+
+    def _block_index_locked(self, plan: Plan, fd: int,
+                            b: int) -> tuple[int, bool]:
+        co = records.cnt_offset(b)
+        (cnt,) = struct.unpack("<I", os.pread(fd, 4, co))
+        cont_off, mask = records.cont_bit(plan.data_blocks, b)
+        bit_byte = os.pread(fd, 1, cont_off)
+        cont = bool(bit_byte and bit_byte[0] & mask)
+        return cnt, cont
+
+    def _prev_flag_locked(self, image_id: str, plan: Plan, fd: int,
+                          b: int) -> bool:
+        """High bit of the sample immediately before block ``b``."""
+        if b == 0:
+            return False
+        _, k = self._frontier(image_id, plan)
+        prev_slot = self._live_slot(plan, k, b - 1)
+        last = os.pread(fd, 2, (prev_slot + 1) * BLOCK - 2)
+        if len(last) != 2:
+            raise EngineError("short read of previous block",
+                              code="corrupt", status=500)
+        return bool(last[1] & 0x80)
+
+    # -- index build -------------------------------------------------------
+    def build_index(self, image_id: str, fault_after_bytes: int | None = None,
+                    hard_stop: bool = False) -> dict:
+        """Scan every data block once and publish the volume-head index.
+
+        The CRC header is written last, so any crash (including a half-written
+        index block) leaves no committed index: recovery zeroes the head again.
+        """
+        with self.lock(image_id):
+            plan = self.plan(image_id)
+            self.recover(image_id)
+            prog, k = self._frontier(image_id, plan)
+            if k < plan.data_blocks or not prog.zeroed:
+                raise EngineError("migration must finish before building the index",
+                                  code="not_ready", status=409)
+            if self._read_index_header(image_id) is not None:
+                raise EngineError("index already built",
+                                  code="exists", status=409)
+            used = records.index_blocks_used(plan.data_blocks)
+            if used > plan.N:
+                raise EngineError("index does not fit in the reserved head",
+                                  code="index_overflow", status=422)
+
+            # mark an open build so a crash can zero the partial head
+            records.write_progress(self.progress_path(image_id), prog, prog.next,
+                                   prog.flags | records.FLAG_INDEX_BUILDING)
+            m = plan.data_blocks
+            cnt = [0] * m
+            cont = bytearray((m + 7) // 8)
+            total = 0
+            prev_flag = False
+            fd = os.open(self.image_path(image_id), os.O_RDWR)
+            try:
+                for b in range(m):
+                    slot = b + plan.N
+                    data = os.pread(fd, BLOCK, slot * BLOCK)
+                    if len(data) != BLOCK:
+                        raise EngineError("short read during index build",
+                                          code="corrupt", status=500)
+                    c, is_cont, _ = self._scan_block(data, prev_flag)
+                    cnt[b] = c
+                    total += c
+                    if is_cont:
+                        cont[b // 8] |= 1 << (b & 7)
+                    prev_flag = bool(data[BLOCK - 1] & 0x80)
+
+                # assemble index blocks in memory and write them in slot order;
+                # slot 0 (header) is committed last.  The 32-byte header and
+                # the start of cnt[] share the first index block.
+                image = bytearray(used * BLOCK)
+                image[0:BLOCK] = records.pack_header(m, plan.N, total)
+                for b in range(m):
+                    struct.pack_into("<I", image, records.cnt_offset(b), cnt[b])
+                cont_base = records.cont_region_offset(m)
+                image[cont_base:cont_base + len(cont)] = cont
+
+                # Write slot 0 (the header block) first and tear it on fault:
+                # a half-written header fails the CRC check, so recovery always
+                # classifies the build as uncommitted and zeroes the head.
+                # The remaining index blocks are only published after a durable
+                # header exists, which is why the header is re-written last on
+                # the success path below.
+                if fault_after_bytes is not None:
+                    n = max(0, min(fault_after_bytes, BLOCK))
+                    records._pwrite_all(fd, bytes(image[:n]), 0)
+                    detail = f"wrote {n} bytes of index header block"
+                    if hard_stop:
+                        os._exit(75)
+                    raise ForcedStop(detail)
+
+                for idx_slot in range(1, used):
+                    records._pwrite_all(fd,
+                                        bytes(image[idx_slot * BLOCK:
+                                                    (idx_slot + 1) * BLOCK]),
+                                        idx_slot * BLOCK)
+                # header re-written (unchanged) last as the commit point, then
+                # the whole head is fsynced
+                records._pwrite_all(fd, bytes(image[:BLOCK]), 0)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+
+            prog = records.read_progress(self.progress_path(image_id))
+            records.write_progress(self.progress_path(image_id), prog, prog.next,
+                                   prog.flags & ~records.FLAG_INDEX_BUILDING)
+            return self.status(image_id)
+
+    # -- trigger location --------------------------------------------------
+    def locate_trigger(self, image_id: str, t: int) -> dict:
+        if t < 1:
+            raise EngineError("trigger ordinal must be >= 1",
+                              code="bad_ordinal", status=400)
+        with self.lock(image_id):
+            plan = self.plan(image_id)
+            self.recover(image_id)
+            hdr = self._read_index_header(image_id)
+            if hdr is None:
+                raise EngineError("index not built",
+                                  code="no_index", status=409)
+            if hdr["data_blocks"] != plan.data_blocks:
+                raise EngineError("index geometry mismatch",
+                                  code="corrupt", status=500)
+            m = plan.data_blocks
+            total = hdr["total"]
+            if t > total:
+                # ordinal unknown: answer from the index alone, no data reads
+                return {"found": False, "ordinal": t, "trigger_total": total,
+                        "block": None, "sample": None}
+
+            fd = os.open(self.image_path(image_id), os.O_RDONLY)
+            try:
+                # prefix-sum scan over cnt[] (index blocks only) to find the
+                # data block where trigger t starts
+                prefix = 0
+                hit = -1
+                rank_in_block = 0
+                for b in range(m):
+                    (c,) = struct.unpack(
+                        "<I", os.pread(fd, 4, records.cnt_offset(b)))
+                    if prefix + c >= t and hit < 0:
+                        hit = b
+                        rank_in_block = t - prefix      # 1-based within block
+                        break
+                    prefix += c
+                if hit < 0:
+                    # inconsistent index: treat as not found, still no data read
+                    return {"found": False, "ordinal": t, "trigger_total": total,
+                            "block": None, "sample": None}
+
+                # exactly one data block is read; the sample position is then
+                # derived inside this same locked snapshot.  The cont bit for
+                # the hit block lives in the index area (not a second data
+                # block) and tells whether its first sample continues a run.
+                _, k = self._frontier(image_id, plan)
+                slot = self._live_slot(plan, k, hit)
+                data = os.pread(fd, BLOCK, slot * BLOCK)
+                if len(data) != BLOCK:
+                    raise EngineError("short read of hit block",
+                                      code="corrupt", status=500)
+                cont_off, cont_mask = records.cont_bit(m, hit)
+                cont_byte = os.pread(fd, 1, cont_off)
+                opening_cont = bool(cont_byte and cont_byte[0] & cont_mask)
+            finally:
+                os.close(fd)
+
+            # the rank_in_block-th rising edge inside this block; an opening
+            # run continued from the previous block (opening_cont) is not a
+            # rising edge, so its flagged first sample must not be counted
+            sample = -1
+            seen = 0
+            prev = opening_cont
+            for i in range(SAMPLES_PER_BLOCK):
+                flag = bool(data[i * 2 + 1] & 0x80)
+                if flag and not prev:
+                    seen += 1
+                    if seen == rank_in_block:
+                        sample = i
+                        break
+                prev = flag
+            if sample < 0:
+                raise EngineError("index/content mismatch while locating trigger",
+                                  code="corrupt", status=500)
+            word = struct.unpack_from("<H", data, sample * 2)[0]
+            return {
+                "found": True,
+                "ordinal": t,
+                "trigger_total": total,
+                "block": hit,
+                "slot": slot,
+                "sample": sample,
+                "word": word,
+                "flag": 1,
+                "block_hex": data.hex(),
+            }
 
     # -- download ----------------------------------------------------------
     def stream(self, image_id: str):
-        """Yield ``zeros(N) || slots[N..B-1]``: the migrated image."""
+        """Yield the final, same-length image.
+
+        With an index the reserved head is streamed verbatim (index preserved);
+        without one it is zero-filled as after the plain migration.
+        """
         with self.lock(image_id):
             plan = self.plan(image_id)
             self.recover(image_id)
@@ -544,11 +992,20 @@ class Migrator:
                                   code="not_ready", status=409)
             if not prog.zeroed:
                 self._zero_front(image_id, plan, prog)
+            hdr = self._read_index_header(image_id)
             fd = os.open(self.image_path(image_id), os.O_RDONLY)
             try:
-                zeros = b"\0" * BLOCK
-                for _ in range(plan.N):
-                    yield zeros
+                if hdr is None:
+                    zeros = b"\0" * BLOCK
+                    for _ in range(plan.N):
+                        yield zeros
+                else:
+                    for b in range(plan.N):
+                        head = os.pread(fd, BLOCK, b * BLOCK)
+                        if len(head) != BLOCK:
+                            raise EngineError("short read during export",
+                                              code="corrupt", status=500)
+                        yield head
                 for b in range(plan.data_blocks):
                     data = os.pread(fd, BLOCK, (b + plan.N) * BLOCK)
                     if len(data) != BLOCK:

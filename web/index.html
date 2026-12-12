@@ -144,6 +144,12 @@
           <input id="f-fault" type="number" min="0" max="4096" step="1" placeholder="例如 2048">
         </div>
       </div>
+      <div class="switch">
+        <input type="radio" name="fault-target" id="ft-data" value="data" checked>
+        <label for="ft-data" style="margin:0">强停撕裂数据块</label>
+        <input type="radio" name="fault-target" id="ft-index" value="index">
+        <label for="ft-index" style="margin:0">强停撕裂索引块（需已建索引）</label>
+      </div>
       <div class="row">
         <button id="btn-read">读出该块（显示哈希与十六进制）</button>
         <button class="primary" id="btn-write">整块改写</button>
@@ -155,12 +161,34 @@
         <button id="btn-random">填入随机块内容</button>
       </div>
       <p class="muted">
-        强停会只写半块并立刻终止该次操作，重启服务后可看到该块要么整块为新值、要么整块回滚为旧值。
+        已建索引时，改写会在同一事务里更新该块（及相邻块）的触发计数与延续位，
+        触发按新内容重新编号；强停后数据块与索引一同回滚或一同生效。
       </p>
     </section>
 
     <section>
-      <h2>④ 镜像列表</h2>
+      <h2>④ 卷首触发索引与定位</h2>
+      <div class="row">
+        <button class="primary" id="btn-index">建立卷首索引</button>
+        <button id="btn-index-half">建索引 + 半块强停</button>
+      </div>
+      <div class="kv"><span>索引状态</span><span id="x-state">—</span></div>
+      <div class="kv"><span>索引占用 / 预留块</span><span id="x-blocks">—</span></div>
+      <div class="kv"><span>触发总数</span><span id="x-total">—</span></div>
+      <label for="f-trig">触发序号（从 1 起）</label>
+      <div class="row">
+        <input id="f-trig" type="number" min="1" step="1" value="1" style="flex:1">
+        <button class="primary" id="btn-locate" style="flex:1">定位触发</button>
+      </div>
+      <div class="muted" id="locate-meta" style="margin-top:8px">—</div>
+      <p class="muted">
+        定位只读取命中的那一个数据块；序号不存在时仅读索引、不碰数据区，并返回触发总数。
+        每个样点为小端 16 位，最高位为触发标志，连续标志 1（含跨块）算一次触发。
+      </p>
+    </section>
+
+    <section>
+      <h2>⑤ 镜像列表</h2>
       <table>
         <thead><tr><th>镜像</th><th>块 B/N/M</th><th>进度</th><th>状态</th><th></th></tr></thead>
         <tbody id="tbl-images"><tr><td colspan="5" class="muted">尚无镜像</td></tr></tbody>
@@ -168,7 +196,7 @@
     </section>
 
     <section>
-      <h2>⑤ 运行日志</h2>
+      <h2>⑥ 运行日志</h2>
       <div class="log" id="log"></div>
     </section>
   </div>
@@ -218,6 +246,13 @@ function render(s) {
   $("btn-start").disabled = s.paused;
   $("btn-pause").disabled = s.paused;
   $("f-block").max = Math.max(0, s.data_blocks - 1);
+  // index panel
+  $("x-state").textContent = s.index_building
+    ? "构建中断（恢复时回滚）" : s.indexed ? "已建立" : "未建立（卷首全零）";
+  $("x-blocks").textContent = `${s.index_blocks} / ${s.tail_blocks}`;
+  $("x-total").textContent = s.indexed ? fmtInt(s.trigger_total) : "—";
+  $("btn-index").disabled = !s.complete || s.indexed;
+  $("btn-index-half").disabled = !s.complete || s.indexed;
 }
 
 async function refresh() {
@@ -230,7 +265,9 @@ async function refresh() {
     }
     for (const s of list.images) {
       const tr = document.createElement("tr");
-      const pill = s.complete ? '<span class="pill ok">完成</span>'
+      const pill = s.complete
+        ? (s.indexed ? '<span class="pill ok">已建索引</span>'
+           : '<span class="pill run">待建索引</span>')
         : s.paused ? '<span class="pill warn">已暂停</span>'
         : s.migrating ? '<span class="pill run">搬移中</span>'
         : '<span class="pill">待搬</span>';
@@ -337,7 +374,8 @@ $("btn-write").onclick = async () => {
   const fault = $("f-fault").value;
   if (fault !== "") {
     const hard = $("f-hard").checked ? "true" : "false";
-    qs = `?fault_bytes=${encodeURIComponent(fault)}&hard_stop=${hard}`;
+    const target = document.querySelector('input[name="fault-target"]:checked').value;
+    qs = `?fault_bytes=${encodeURIComponent(fault)}&fault_target=${target}&hard_stop=${hard}`;
   }
   try {
     const res = await fetch(`${API}/images/${current}/blocks/${b}${qs}`,
@@ -348,6 +386,47 @@ $("btn-write").onclick = async () => {
         res.status === 503 ? "err" : "ok");
     refresh();
   } catch (e) { log(`改写失败：${e.message}`, "err"); }
+};
+
+$("btn-index").onclick = async () => {
+  if (!current) return;
+  try {
+    const r = await api(`/images/${current}/index/build`, { method: "POST" });
+    render(r);
+    log(`卷首索引已建立，触发总数 ${fmtInt(r.trigger_total)}，占用 ${r.index_blocks} 块`, "ok");
+  } catch (e) { log(`建立索引失败：${e.message}`, "err"); }
+  refresh();
+};
+
+$("btn-index-half").onclick = async () => {
+  if (!current) return;
+  const hard = $("f-hard").checked ? "true" : "false";
+  try {
+    await fetch(`${API}/images/${current}/index/build?fault_bytes=2048&hard_stop=${hard}`,
+                { method: "POST" });
+  } catch (e) { /* connection dropped on hard stop */ }
+  log("索引半块写入后强停——重启后卷首回零，可重新建立", "err");
+  refresh();
+};
+
+$("btn-locate").onclick = async () => {
+  if (!current) return;
+  const t = $("f-trig").value;
+  try {
+    const r = await api(`/images/${current}/triggers/${encodeURIComponent(t)}`);
+    if (!r.found) {
+      $("locate-meta").innerHTML =
+        `查无第 <b>${r.ordinal}</b> 号触发（未读数据区）。当前触发总数：<b>${fmtInt(r.trigger_total)}</b>`;
+      log(`序号 ${r.ordinal} 不存在，触发总数 ${r.trigger_total}`, "err");
+      return;
+    }
+    $("locate-meta").innerHTML =
+      `第 <b>${r.ordinal}</b> 号触发 → 原块号 <b>${r.block}</b>` +
+      `（实际槽 ${r.slot}），块内样点号 <b>${r.sample}</b>` +
+      `，样点值 <code>0x${(r.word >>> 0).toString(16).padStart(4, "0")}</code>` +
+      `（最高位=1）。触发总数 ${fmtInt(r.trigger_total)}`;
+    log(`定位：块 ${r.block} 样点 ${r.sample}`, "ok");
+  } catch (e) { log(`定位失败：${e.message}`, "err"); }
 };
 
 $("btn-del").onclick = async () => {

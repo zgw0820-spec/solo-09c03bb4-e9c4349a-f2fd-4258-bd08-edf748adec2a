@@ -213,3 +213,142 @@ def test_repeated_kills_do_not_corrupt(data_root):
         assert out == b"\0" * (N * BLOCK) + expected[: M * BLOCK]
     finally:
         server.stop()
+
+
+# ---------------------------------------------------------------------------
+# trigger index: SIGKILL during index build and during indexed rewrites
+# ---------------------------------------------------------------------------
+
+def _flagged_image(seed: int = 201):
+    """A RAW image whose words carry several high-bit trigger runs."""
+    import struct
+    rng = random.Random(seed)
+    samples = M * (BLOCK // 2)
+    words = [rng.randrange(0, 0x8000) for _ in range(samples)]
+    for start, length in ((10, 4), (BLOCK // 2 - 3, 6), (3 * (BLOCK // 2) + 9, 2)):
+        for i in range(start, start + length):
+            words[i] |= 0x8000
+    data = b"".join(struct.pack("<H", w) for w in words)
+    return data + b"\0" * (N * BLOCK)
+
+
+def _wait_complete(server):
+    import json
+    req(server.url("/api/images/img/migrate/start"), method="POST")
+    for _ in range(200):
+        st, body = req(server.url("/api/images/img"))
+        if json.loads(body)["complete"]:
+            return json.loads(body)
+        time.sleep(0.02)
+    raise RuntimeError("migration did not complete")
+
+
+def test_sigkill_during_index_build_zeroes_head_on_restart(data_root):
+    image = _flagged_image()
+    server = Server(data_root)
+    server.start()
+    try:
+        st, body = req(server.url(f"/api/images/img?tail_blocks={N}"),
+                       method="PUT", data=image)
+        assert st == 201, body
+        _wait_complete(server)
+
+        # kill the process halfway through writing the index header
+        try:
+            req(server.url("/api/images/img/index/build"
+                           "?fault_bytes=777&hard_stop=true"),
+                method="POST", timeout=5)
+        except Exception:
+            pass
+        server.proc.wait(timeout=20)
+        assert server.proc.returncode is not None
+
+        server.start()
+        import json
+        st, body = req(server.url("/api/images/img"))
+        status = json.loads(body)
+        assert status["indexed"] is False
+        assert status["index_building"] is False
+
+        # the reserved head is back to all zeros; a fresh build then succeeds
+        mig = Migrator(data_root)
+        head = open(mig.image_path("img"), "rb").read(N * BLOCK)
+        assert head == b"\0" * (N * BLOCK)
+        st = mig.build_index("img")
+        assert st["indexed"] is True and st["trigger_total"] >= 1
+    finally:
+        server.stop()
+
+
+def test_sigkill_during_indexed_rewrite_rolls_back_data_and_index(data_root):
+    image = _flagged_image(202)
+    server = Server(data_root)
+    server.start()
+    try:
+        st, body = req(server.url(f"/api/images/img?tail_blocks={N}"),
+                       method="PUT", data=image)
+        assert st == 201, body
+        _wait_complete(server)
+        st, body = req(server.url("/api/images/img/index/build"),
+                       method="POST")
+        assert st == 200, body
+        import json
+        total_before = json.loads(body)["trigger_total"]
+
+        block = 2
+        replacement = bytes([0x55]) * BLOCK
+        for target in ("data", "index"):
+            try:
+                req(server.url(f"/api/images/img/blocks/{block}"
+                               f"?fault_bytes=1500&fault_target={target}"
+                               "&hard_stop=true"),
+                    method="PUT", data=replacement, timeout=5)
+            except Exception:
+                pass
+            server.proc.wait(timeout=20)
+            assert server.proc.returncode is not None
+            server.start()
+
+            # after recovery both the data block and the trigger total match
+            # the pre-edit state
+            st, body = req(server.url("/api/images/img"))
+            assert json.loads(body)["trigger_total"] == total_before
+            st, body = req(server.url(f"/api/images/img/blocks/{block}"))
+            assert st == 200
+            assert body == image[block * BLOCK:(block + 1) * BLOCK]
+    finally:
+        server.stop()
+
+
+def test_confirmed_indexed_rewrite_survives_sigkill_cycle(data_root):
+    image = _flagged_image(203)
+    server = Server(data_root)
+    server.start()
+    try:
+        st, _ = req(server.url(f"/api/images/img?tail_blocks={N}"),
+                    method="PUT", data=image)
+        assert st == 201
+        _wait_complete(server)
+        assert req(server.url("/api/images/img/index/build"),
+                   method="POST")[0] == 200
+
+        block = 1
+        replacement = bytes([0x7E]) * BLOCK
+        st, body = req(server.url(f"/api/images/img/blocks/{block}"),
+                       method="PUT", data=replacement)
+        assert st == 200, body
+        import json
+        total = json.loads(body)["trigger_total"]
+
+        # an unrelated hard kill must not lose the confirmed rewrite or its
+        # committed index update (the journal was already durably removed)
+        server.kill()
+        server.start()
+
+        st, body = req(server.url(f"/api/images/img/blocks/{block}"))
+        assert body == replacement
+        st, body = req(server.url("/api/images/img"))
+        assert json.loads(body)["trigger_total"] == total
+        assert json.loads(body)["indexed"] is True
+    finally:
+        server.stop()

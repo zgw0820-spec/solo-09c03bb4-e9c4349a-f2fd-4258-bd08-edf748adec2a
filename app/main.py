@@ -13,6 +13,9 @@ POST   /api/images/{id}/migrate/pause
 POST   /api/images/{id}/migrate/resume
 GET    /api/images/{id}/blocks/{b}       read by original block number
 PUT    /api/images/{id}/blocks/{b}       atomic rewrite by original block number
+                                         (?fault_bytes=&fault_target=data|index&hard_stop=)
+POST   /api/images/{id}/index/build      build the volume-head trigger index
+GET    /api/images/{id}/triggers/{t}     locate trigger ordinal t (1-based)
 GET    /api/images/{id}/download         final image, same length as the disk
 DELETE /api/images/{id}                  remove an image
 
@@ -159,6 +162,7 @@ def create_app(data_root: str | None = None) -> FastAPI:
     @app.put("/api/images/{image_id}/blocks/{b}")
     async def write_block(image_id: str, b: int, request: Request,
                           fault_bytes: int | None = None,
+                          fault_target: str = "data",
                           hard_stop: bool = False):
         body = await request.body()
         if len(body) != BLOCK:
@@ -166,11 +170,26 @@ def create_app(data_root: str | None = None) -> FastAPI:
                               code="bad_block", status=422)
         try:
             return mig.write_block(image_id, b, body, fault_after_bytes=fault_bytes,
+                                   fault_target=fault_target, hard_stop=hard_stop)
+        except ForcedStop as exc:
+            return JSONResponse(
+                {"stopped": True, "detail": str(exc), "status": mig.status(image_id)},
+                status_code=503)
+
+    @app.post("/api/images/{image_id}/index/build")
+    async def build_index(image_id: str, fault_bytes: int | None = None,
+                          hard_stop: bool = False):
+        try:
+            return mig.build_index(image_id, fault_after_bytes=fault_bytes,
                                    hard_stop=hard_stop)
         except ForcedStop as exc:
             return JSONResponse(
                 {"stopped": True, "detail": str(exc), "status": mig.status(image_id)},
                 status_code=503)
+
+    @app.get("/api/images/{image_id}/triggers/{t}")
+    async def locate_trigger(image_id: str, t: int):
+        return mig.locate_trigger(image_id, t)
 
     @app.get("/api/images/{image_id}/download")
     async def download(image_id: str):
