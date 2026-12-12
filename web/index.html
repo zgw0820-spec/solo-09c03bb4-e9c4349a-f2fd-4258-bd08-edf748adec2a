@@ -1,0 +1,369 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>试车振动记录仪 — 升级迁移</title>
+<style>
+  :root { color-scheme: light dark; --bg:#101418; --panel:#1a2027; --fg:#e7edf3;
+          --muted:#94a3b3; --line:#2b3540; --accent:#4f9cf9; --ok:#3ecf8e;
+          --warn:#f5b83d; --bad:#f26d6d; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:14px/1.5 system-ui, "Noto Sans SC", sans-serif;
+         background:var(--bg); color:var(--fg); }
+  header { padding:16px 24px; border-bottom:1px solid var(--line);
+           display:flex; align-items:baseline; gap:12px; }
+  header h1 { font-size:17px; margin:0; }
+  header span { color:var(--muted); font-size:12px; }
+  main { display:grid; grid-template-columns: 360px 1fr; gap:20px;
+         padding:20px 24px; align-items:start; }
+  @media (max-width: 860px) { main { grid-template-columns: 1fr; } }
+  section { background:var(--panel); border:1px solid var(--line);
+            border-radius:10px; padding:16px; }
+  h2 { font-size:14px; margin:0 0 12px; letter-spacing:.02em; }
+  label { display:block; font-size:12px; color:var(--muted); margin:10px 0 4px; }
+  input[type=text], input[type=number], input[type=file] {
+    width:100%; padding:8px; border-radius:6px; border:1px solid var(--line);
+    background:#0d1116; color:var(--fg); font:inherit; }
+  button { font:inherit; padding:8px 12px; border-radius:6px; cursor:pointer;
+           border:1px solid var(--line); background:#222b34; color:var(--fg); }
+  button:hover:not(:disabled) { border-color:var(--accent); }
+  button:disabled { opacity:.45; cursor:not-allowed; }
+  button.primary { background:var(--accent); color:#08111c; border-color:transparent;
+                   font-weight:600; }
+  button.danger { background:#3a1f22; border-color:#5c2b2f; color:#ffb3b3; }
+  .row { display:flex; gap:8px; margin-top:10px; flex-wrap:wrap; }
+  .row > * { flex:1; }
+  .muted { color:var(--muted); font-size:12px; }
+  .bar { height:10px; background:#0d1116; border-radius:6px; overflow:hidden;
+         border:1px solid var(--line); margin:12px 0 6px; }
+  .bar > i { display:block; height:100%; width:0;
+             background:linear-gradient(90deg,#3ecf8e,#4f9cf9); transition:width .25s; }
+  .stats { display:grid; grid-template-columns:repeat(3,1fr); gap:8px; margin-top:12px; }
+  .stat { background:#0d1116; border:1px solid var(--line); border-radius:8px;
+          padding:10px; }
+  .stat b { display:block; font-size:18px; }
+  .stat span { font-size:11px; color:var(--muted); }
+  table { width:100%; border-collapse:collapse; font-size:12px; }
+  th, td { text-align:left; padding:7px 6px; border-bottom:1px solid var(--line);
+           vertical-align:middle; }
+  th { color:var(--muted); font-weight:500; }
+  code { background:#0d1116; padding:1px 5px; border-radius:4px; font-size:12px; }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px;
+          font-size:11px; border:1px solid var(--line); }
+  .pill.ok { color:var(--ok); border-color:#245a43; }
+  .pill.run { color:var(--accent); border-color:#24486a; }
+  .pill.warn { color:var(--warn); border-color:#5c4a20; }
+  .pill.bad { color:var(--bad); border-color:#5c2727; }
+  .log { background:#0d1116; border:1px solid var(--line); border-radius:8px;
+         padding:10px; height:180px; overflow:auto; font:12px ui-monospace, monospace;
+         white-space:pre-wrap; color:#b9c6d3; }
+  .log .err { color:var(--bad); }
+  .log .ok { color:var(--ok); }
+  .blockview { display:grid; gap:10px; margin-top:10px; }
+  textarea { width:100%; height:120px; background:#0d1116; color:var(--fg);
+             border:1px solid var(--line); border-radius:6px; padding:8px;
+             font:12px ui-monospace, monospace; resize:vertical; }
+  .switch { display:flex; align-items:center; gap:8px; margin-top:12px;
+            font-size:12px; color:var(--muted); }
+  .switch input { width:auto; }
+  .kv { display:flex; justify-content:space-between; font-size:12px; padding:3px 0;
+        border-bottom:1px dashed #222b34; }
+  .kv span:last-child { font-variant-numeric: tabular-nums; }
+</style>
+</head>
+<body>
+<header>
+  <h1>试车振动记录仪 · 数据区后移迁移</h1>
+  <span>4 KiB/块 · 辅助空间上限 64 KiB · 断电续搬</span>
+</header>
+
+<main>
+  <!-- left column: import + controls -->
+  <div style="display:grid; gap:20px;">
+    <section>
+      <h2>① 导入 RAW 镜像</h2>
+      <label for="f-id">镜像标识</label>
+      <input id="f-id" type="text" placeholder="例如 run-2026-12-12" autocomplete="off">
+      <label for="f-file">RAW 镜像文件（必须是 4096 字节的整数倍）</label>
+      <input id="f-file" type="file" accept=".img,.raw,.bin,application/octet-stream">
+      <label for="f-tail">盘尾空闲块数 N</label>
+      <input id="f-tail" type="number" min="1" step="1" value="32" placeholder="N">
+      <div class="row">
+        <button class="primary" id="btn-import">上传并建立迁移任务</button>
+      </div>
+      <p class="muted" style="margin-top:10px">
+        镜像原样保存，迁移只做原地块拷贝；前 N 块最终清零，其余按原顺序保留。
+      </p>
+    </section>
+
+    <section>
+      <h2>② 迁移控制</h2>
+      <div class="row">
+        <button class="primary" id="btn-start">开始 / 继续</button>
+        <button id="btn-pause">暂停</button>
+      </div>
+      <div class="row">
+        <button id="btn-step">单步搬移</button>
+        <button id="btn-step-half">单步 + 搬半块强停</button>
+      </div>
+      <div class="switch">
+        <input type="checkbox" id="f-auto" checked>
+        <label for="f-auto" style="margin:0">自动轮询进度</label>
+      </div>
+      <div class="switch">
+        <input type="checkbox" id="f-hard" checked>
+        <label for="f-hard" style="margin:0">半块强停时直接杀掉服务进程（模拟断电，Docker 会自动重启）</label>
+      </div>
+      <div class="kv"><span>镜像</span><span id="s-id">—</span></div>
+      <div class="kv"><span>总块数 / 数据块 / 尾空闲</span><span id="s-geo">—</span></div>
+      <div class="kv"><span>已搬 / 未搬</span><span id="s-moved">—</span></div>
+      <div class="kv"><span>辅助空间峰值</span><span id="s-aux">—</span></div>
+      <div class="kv"><span>中断的改写</span><span id="s-pending">无</span></div>
+      <div class="bar"><i id="s-bar"></i></div>
+      <div class="row">
+        <a id="btn-download" href="#" style="flex:1">
+          <button style="width:100%" id="btn-dl" disabled>下载迁移后镜像（等长）</button>
+        </a>
+        <button class="danger" id="btn-del" disabled>删除</button>
+      </div>
+    </section>
+  </div>
+
+  <!-- right column: block viewer, image list, log -->
+  <div style="display:grid; gap:20px;">
+    <section>
+      <h2>③ 按原块号读写（搬移中随时可用）</h2>
+      <div class="row">
+        <div style="flex:2">
+          <label for="f-block">原块号 b</label>
+          <input id="f-block" type="number" min="0" step="1" value="0">
+        </div>
+        <div style="flex:2">
+          <label for="f-fault">写半块强停字节数（0–4096，留空正常写）</label>
+          <input id="f-fault" type="number" min="0" max="4096" step="1" placeholder="例如 2048">
+        </div>
+      </div>
+      <div class="row">
+        <button id="btn-read">读出该块（显示哈希与十六进制）</button>
+        <button class="primary" id="btn-write">整块改写</button>
+      </div>
+      <div class="muted" id="read-meta" style="margin-top:8px">—</div>
+      <textarea id="f-hex" placeholder="4096 字节的十六进制（8192 个字符）；可点“读出”填入，再改写。"></textarea>
+      <div class="row">
+        <button id="btn-fill">用 0xAB 填充块内容</button>
+        <button id="btn-random">填入随机块内容</button>
+      </div>
+      <p class="muted">
+        强停会只写半块并立刻终止该次操作，重启服务后可看到该块要么整块为新值、要么整块回滚为旧值。
+      </p>
+    </section>
+
+    <section>
+      <h2>④ 镜像列表</h2>
+      <table>
+        <thead><tr><th>镜像</th><th>块 B/N/M</th><th>进度</th><th>状态</th><th></th></tr></thead>
+        <tbody id="tbl-images"><tr><td colspan="5" class="muted">尚无镜像</td></tr></tbody>
+      </table>
+    </section>
+
+    <section>
+      <h2>⑤ 运行日志</h2>
+      <div class="log" id="log"></div>
+    </section>
+  </div>
+</main>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const API = "/api";
+let current = null;       // selected image id
+let timer = null;
+
+function log(msg, cls) {
+  const el = $("log");
+  const line = document.createElement("div");
+  if (cls) line.className = cls;
+  line.textContent = `[${new Date().toLocaleTimeString()}] ${msg}`;
+  el.appendChild(line);
+  el.scrollTop = el.scrollHeight;
+}
+
+async function api(path, opts = {}) {
+  const res = await fetch(API + path, opts);
+  const ct = res.headers.get("content-type") || "";
+  if (ct.includes("application/json")) {
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  }
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  return res;
+}
+
+function fmtInt(n) { return (n ?? 0).toLocaleString("en-US"); }
+
+function render(s) {
+  current = s.id;
+  $("s-id").textContent = s.id;
+  $("s-geo").textContent = `${s.blocks} / ${s.data_blocks} / ${s.tail_blocks}`;
+  $("s-moved").textContent = `${fmtInt(s.moved_blocks)} / ${fmtInt(s.remaining_blocks)}`;
+  $("s-aux").textContent = `${fmtInt(s.aux_bytes)} B / ${fmtInt(s.aux_limit)} B`;
+  $("s-pending").textContent = s.pending_edit
+    ? `块 ${s.pending_edit.block}（将在恢复时整块回滚）` : "无";
+  $("s-bar").style.width = `${(s.progress * 100).toFixed(1)}%`;
+  $("btn-dl").disabled = !s.complete;
+  $("btn-del").disabled = false;
+  $("btn-download").href = s.complete ? `${API}/images/${s.id}/download` : "#";
+  $("btn-start").disabled = s.paused;
+  $("btn-pause").disabled = s.paused;
+  $("f-block").max = Math.max(0, s.data_blocks - 1);
+}
+
+async function refresh() {
+  try {
+    const list = await api("/images");
+    const tbody = $("tbl-images");
+    tbody.innerHTML = "";
+    if (!list.images.length) {
+      tbody.innerHTML = '<tr><td colspan="5" class="muted">尚无镜像</td></tr>';
+    }
+    for (const s of list.images) {
+      const tr = document.createElement("tr");
+      const pill = s.complete ? '<span class="pill ok">完成</span>'
+        : s.paused ? '<span class="pill warn">已暂停</span>'
+        : s.migrating ? '<span class="pill run">搬移中</span>'
+        : '<span class="pill">待搬</span>';
+      tr.innerHTML = `<td><code>${s.id}</code></td>
+        <td>${s.blocks} / ${s.tail_blocks} / ${s.data_blocks}</td>
+        <td>${(s.progress * 100).toFixed(1)}%</td>
+        <td>${pill}</td>
+        <td><button data-id="${s.id}">查看</button></td>`;
+      tr.querySelector("button").onclick = () => select(s.id);
+      tbody.appendChild(tr);
+    }
+    if (!current && list.images.length) select(list.images[0].id);
+    if (current) {
+      const s = list.images.find(x => x.id === current);
+      if (s) render(s);
+    }
+  } catch (e) { log(e.message, "err"); }
+}
+
+async function select(id) {
+  current = id;
+  try { render(await api(`/images/${id}`)); log(`选择镜像 ${id}`); }
+  catch (e) { log(e.message, "err"); }
+}
+
+async function act(fn, label) {
+  try { const r = await fn(); if (r) render(r); log(label, "ok"); }
+  catch (e) { log(`${label}失败：${e.message}`, "err"); }
+  refresh();
+}
+
+$("btn-import").onclick = async () => {
+  const id = $("f-id").value.trim();
+  const file = $("f-file").files[0];
+  const tail = $("f-tail").value;
+  if (!id || !file) { log("请填写镜像标识并选择文件", "err"); return; }
+  if (file.size % 4096 !== 0) { log("文件大小必须是 4096 的整数倍", "err"); return; }
+  $("btn-import").disabled = true;
+  log(`上传 ${file.name}（${fmtInt(file.size)} B）…`);
+  try {
+    // 直接以原始字节流 PUT，服务端边收边写盘，不在镜像外产生副本
+    const res = await fetch(`${API}/images/${encodeURIComponent(id)}?tail_blocks=${encodeURIComponent(tail)}`,
+      { method: "PUT", body: file, headers: { "Content-Type": "application/octet-stream" } });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    log(`导入完成：${data.id}，${data.blocks} 块，N=${data.tail_blocks}`, "ok");
+    render(data); refresh();
+  } catch (e) { log(`导入失败：${e.message}`, "err"); }
+  finally { $("btn-import").disabled = false; }
+};
+
+$("btn-start").onclick = () => act(() => api(`/images/${current}/migrate/start`, { method: "POST" }), "已开始搬移");
+$("btn-pause").onclick = () => act(() => api(`/images/${current}/migrate/pause`, { method: "POST" }), "已暂停");
+$("btn-step").onclick = () => act(() => api(`/images/${current}/migrate/step`, { method: "POST" }), "单步完成");
+
+$("btn-step-half").onclick = async () => {
+  if (!current) return;
+  const hard = $("f-hard").checked ? "true" : "false";
+  try {
+    const r = await api(`/images/${current}/migrate/step?fault_bytes=2048&hard_stop=${hard}`,
+                        { method: "POST" });
+    render(r.status || r);
+    log("半块写入后强停——重启服务或刷新可看到整块一致", "err");
+  } catch (e) { log(`强停：${e.message}（服务被杀后会自动重启）`, "err"); }
+  refresh();
+};
+
+$("btn-read").onclick = async () => {
+  if (!current) return;
+  const b = $("f-block").value;
+  try {
+    const res = await api(`/images/${current}/blocks/${b}`);
+    const buf = new Uint8Array(await res.arrayBuffer());
+    const hex = [...buf].map(x => x.toString(16).padStart(2, "0")).join("");
+    $("f-hex").value = hex;
+    const digest = await crypto.subtle.digest("SHA-256", buf);
+    const hash = [...new Uint8Array(digest)].slice(0, 8)
+      .map(x => x.toString(16).padStart(2, "0")).join("");
+    $("read-meta").textContent = `块 ${b}：${buf.length} 字节，SHA-256 前缀 ${hash}`;
+    log(`读出块 ${b}（${buf.length} B）`, "ok");
+  } catch (e) { log(`读出失败：${e.message}`, "err"); }
+};
+
+$("btn-fill").onclick = () => {
+  $("f-hex").value = "ab".repeat(4096);
+};
+
+$("btn-random").onclick = () => {
+  const buf = new Uint8Array(4096);
+  crypto.getRandomValues(buf);
+  $("f-hex").value = [...buf].map(x => x.toString(16).padStart(2, "0")).join("");
+};
+
+$("btn-write").onclick = async () => {
+  if (!current) return;
+  const b = $("f-block").value;
+  const hex = $("f-hex").value.replace(/\s+/g, "");
+  if (hex.length !== 8192 || /[^0-9a-fA-F]/.test(hex)) {
+    log("块内容必须是 8192 个十六进制字符（4096 字节）", "err"); return;
+  }
+  const bytes = new Uint8Array(4096);
+  for (let i = 0; i < 4096; i++) bytes[i] = parseInt(hex.substr(i * 2, 2), 16);
+  let qs = "";
+  const fault = $("f-fault").value;
+  if (fault !== "") {
+    const hard = $("f-hard").checked ? "true" : "false";
+    qs = `?fault_bytes=${encodeURIComponent(fault)}&hard_stop=${hard}`;
+  }
+  try {
+    const res = await fetch(`${API}/images/${current}/blocks/${b}${qs}`,
+      { method: "PUT", body: bytes });
+    const data = await res.json();
+    if (!res.ok && res.status !== 503) throw new Error(data.error || `HTTP ${res.status}`);
+    log(res.status === 503 ? `改写被半块强停：${data.detail}` : `块 ${b} 已整块改写`,
+        res.status === 503 ? "err" : "ok");
+    refresh();
+  } catch (e) { log(`改写失败：${e.message}`, "err"); }
+};
+
+$("btn-del").onclick = async () => {
+  if (!current || !confirm(`删除镜像 ${current}？`)) return;
+  try { await api(`/images/${current}`, { method: "DELETE" }); log("已删除", "ok");
+        current = null; refresh(); }
+  catch (e) { log(e.message, "err"); }
+};
+
+$("f-auto").onchange = () => {
+  if (timer) { clearInterval(timer); timer = null; }
+  if ($("f-auto").checked) timer = setInterval(refresh, 1000);
+};
+
+refresh();
+timer = setInterval(refresh, 1000);
+</script>
+</body>
+</html>
